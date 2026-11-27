@@ -1,0 +1,1676 @@
+---
+title: "Análisis estadístico del gasto en alimentos de las entidades federativas de México"
+subtitle: "Estadística Aplicada · Examen Práctico"
+author: "Mario Emiliano Rangel Alférez, Damián Booz García Gómez, Nataly Pamela Ramírez Cano, María Fernanda Yañez Obregón, Adolfo Lopantzi Vázquez " 
+affiliation: "Facultad de Economía, UNAM · Licenciatura en Economía Industrial"
+date: today
+date-format: "D [de] MMMM [de] YYYY"
+lang: es
+format:
+  html:
+    toc: true
+    toc-title: "Contenido"
+    toc-depth: 3
+    number-sections: true
+    code-fold: true
+    code-summary: "Ver código"
+    code-tools: true
+    theme: cosmo
+    fig-width: 8
+    fig-height: 5
+    fig-align: center
+    embed-resources: true
+    smooth-scroll: true
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+```{r}
+#| label: setup
+#| include: false
+
+library(readr)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(knitr)
+
+options(OutDec = ".", digits = 4, scipen = 999, knitr.kable.NA = "")
+theme_set(theme_minimal(base_size = 12) +
+            theme(plot.title = element_text(face = "bold"),
+                  plot.subtitle = element_text(colour = "grey35"),
+                  legend.position = "bottom"))
+
+colores_zona <- c(CENTRO = "#2C6E9B", NORTE = "#E08E2B", SUR = "#4C9F70")
+
+# Muestra p-values / probabilidades pequeñas de forma limpia
+fp <- function(p) ifelse(p < 0.001, "< 0.001", sprintf("%.3f", p))
+
+# Paquete opcional para poner dos gráficas lado a lado
+gridExtra_ok <- requireNamespace("gridExtra", quietly = TRUE)
+
+# ---------------------------------------------------------------
+# Mapa de México
+# ---------------------------------------------------------------
+# Paquetes para dibujar el mapa (si faltan, se intentan instalar una sola vez)
+for (p in c("sf", "rnaturalearth")) {
+  if (!requireNamespace(p, quietly = TRUE)) try(install.packages(p), silent = TRUE)
+}
+if (requireNamespace("rnaturalearth", quietly = TRUE) &&
+    !requireNamespace("rnaturalearthhires", quietly = TRUE)) {
+  try(install.packages("rnaturalearthhires", repos = "https://ropensci.r-universe.dev",
+                       type = "source"), silent = TRUE)
+}
+
+# Claves INEGI (01 a 32) y abreviaturas de las entidades, en el orden de la clave
+cat_ent <- data.frame(
+  CVE = sprintf("%02d", 1:32),
+  nombre = c("aguascalientes", "baja california", "baja california sur", "campeche",
+             "coahuila", "colima", "chiapas", "chihuahua", "ciudad de mexico", "durango",
+             "guanajuato", "guerrero", "hidalgo", "jalisco", "mexico", "michoacan",
+             "morelos", "nayarit", "nuevo leon", "oaxaca", "puebla", "queretaro",
+             "quintana roo", "san luis potosi", "sinaloa", "sonora", "tabasco",
+             "tamaulipas", "tlaxcala", "veracruz", "yucatan", "zacatecas"),
+  abr = c("AGS", "BC", "BCS", "CAMP", "COAH", "COL", "CHIS", "CHIH", "CDMX", "DGO", "GTO",
+          "GRO", "HGO", "JAL", "MEX", "MICH", "MOR", "NAY", "NL", "OAX", "PUE", "QRO",
+          "QROO", "SLP", "SIN", "SON", "TAB", "TAMPS", "TLAX", "VER", "YUC", "ZAC"),
+  # posición en el mapa de cuadros (solo se usa si no se puede descargar el mapa real)
+  col  = c(4, 1, 1, 10, 4, 3, 9, 3, 6, 3, 5, 5, 7, 3, 5, 4, 6, 2, 5, 8, 8, 6, 11, 5, 2, 2, 9, 6, 7, 8, 11, 4),
+  fila = c(3, 1, 2, 4, 1, 4, 5, 1, 4, 2, 3, 5, 3, 3, 4, 4, 5, 3, 1, 5, 4, 3, 4, 2, 2, 1, 4, 1, 4, 3, 3, 2)
+)
+
+# Convierte nombres de estados (con o sin acentos) en la clave INEGI
+quitar_acentos <- function(x) chartr("áéíóúüñ", "aeiouun", tolower(x))
+cve_por_nombre <- function(x) {
+  x <- quitar_acentos(x)
+  x <- sub("^estado de ", "", x)
+  x <- sub(" de zaragoza$| de ocampo$| de ignacio de la llave$", "", x)
+  x[x %in% c("distrito federal", "mexico city", "cdmx")] <- "ciudad de mexico"
+  i <- match(x, cat_ent$nombre)
+  ifelse(is.na(i), NA_character_, cat_ent$CVE[i])
+}
+
+# Revisa que un objeto sf tenga exactamente las 32 entidades y les pone su clave
+preparar_mapa <- function(g) {
+  g <- sf::st_as_sf(g)
+  if (nrow(g) != 32) stop("no tiene 32 entidades")
+  cve <- NULL
+  for (col in setdiff(names(g), attr(g, "sf_column"))) {
+    v <- g[[col]]
+    if (is.character(v) || is.factor(v)) {
+      v <- as.character(v)
+      c1 <- cve_por_nombre(v)
+      if (sum(!is.na(c1)) == 32 && !anyDuplicated(c1)) { cve <- c1; break }
+    }
+    if (is.numeric(v) || is.character(v)) {
+      n <- suppressWarnings(as.integer(v))
+      if (!anyNA(n) && setequal(n, 1:32)) { cve <- sprintf("%02d", n); break }
+    }
+  }
+  if (is.null(cve)) stop("no se pudieron identificar los estados")
+  g$CVE <- cve
+  g[, "CVE"]
+}
+
+# Se prueban varias fuentes del mapa y se usa la primera que funcione
+mx_sf <- NULL
+if (requireNamespace("sf", quietly = TRUE)) {
+  suppressMessages(sf::sf_use_s2(FALSE))
+  fuentes <- list(
+    function() rnaturalearth::ne_states(country = "Mexico", returnclass = "sf"),
+    function() sf::read_sf("https://raw.githubusercontent.com/angelnmara/geojson/master/mexicoHigh.json"),
+    function() sf::read_sf("https://raw.githubusercontent.com/PhantomInsights/mexico-geojson/main/mexico.json")
+  )
+  for (f in fuentes) {
+    if (!is.null(mx_sf)) break
+    mx_sf <- tryCatch(preparar_mapa(f()), error = function(e) NULL)
+  }
+}
+
+# Dibuja un mapa de México. `df` debe traer CVE_ENT y la variable `var`;
+# si trae además una columna `facet`, se hace un panel por cada valor.
+mapa_mx <- function(df, var, etiqueta = TRUE, color_txt = "grey10") {
+  d <- df
+  d$CVE <- sprintf("%02d", as.integer(d$CVE_ENT))
+  d <- d[, intersect(c("CVE", var, "facet"), names(d))]
+  d <- merge(cat_ent[, c("CVE", "abr", "col", "fila")], d, by = "CVE")
+
+  if (!is.null(mx_sf)) {
+    g <- dplyr::left_join(mx_sf, d, by = "CVE")
+    p <- ggplot(g) +
+      geom_sf(aes(fill = .data[[var]]), colour = "white", linewidth = 0.25) +
+      theme_void(base_size = 12)
+    if (etiqueta) p <- p + geom_sf_text(aes(label = abr), size = 2.3, colour = color_txt,
+                                        check_overlap = TRUE)
+  } else {
+    p <- ggplot(d, aes(x = col, y = -fila)) +
+      geom_tile(aes(fill = .data[[var]]), colour = "white", linewidth = 0.8,
+                width = 0.97, height = 0.97) +
+      coord_fixed() +
+      theme_void(base_size = 12)
+    if (etiqueta) p <- p + geom_text(aes(label = abr), size = 2.7, colour = color_txt)
+  }
+  if ("facet" %in% names(d)) p <- p + facet_wrap(~facet)
+  p + theme(legend.position = "bottom",
+            plot.title = element_text(face = "bold"),
+            plot.subtitle = element_text(colour = "grey35"),
+            strip.text = element_text(face = "bold"))
+}
+```
+
+# Introducción
+
+En este trabajo aplicamos los temas vistos en la clase de Estadística Aplicada a una base de datos con la **distribución porcentual del gasto en alimentos** de las 32 entidades federativas de México. Cada fila es un estado y cada columna es el porcentaje de su gasto en alimentos que se destina a una categoría (cereales, carnes, verduras, bebidas, etc.). En cada estado las categorías suman 100%.
+
+El trabajo sigue este orden:
+
+1.  **Análisis exploratorio de datos**, con un mapa de México.
+2.  **Correlación y normal bivariada.**
+3.  **Ajuste de distribuciones** por el método de momentos.
+4.  **Estimación por intervalos.**
+5.  **Pruebas de hipótesis.**
+6.  **Análisis de varianza (ANOVA).**
+7.  **Componentes principales (PCA).**
+8.  **Análisis de conglomerados (clusters).**
+
+La pregunta que queremos responder es qué tanto cambia la forma de gastar en alimentos entre el Norte, el Centro y el Sur del país.
+
+# Datos
+
+```{r}
+#| label: carga-datos
+
+datos <- read_csv("alimentos_porcentaje.csv",
+                  col_types = cols(CVE_ENT = col_character()),
+                  show_col_types = FALSE) |>
+  mutate(ZONA = factor(ZONA, levels = c("CENTRO", "NORTE", "SUR")))
+
+# Las 15 categorías de gasto (suman 100% en cada estado)
+vars <- c("cereales", "carnes", "pescado", "leche", "huevo", "aceites",
+          "tuberculo", "verduras", "frutas", "azucar", "cafe", "especias",
+          "otros_alim", "bebidas", "ali_fuera")
+
+etiquetas <- c(cereales = "Cereales", carnes = "Carnes", pescado = "Pescado",
+               leche = "Leche", huevo = "Huevo", aceites = "Aceites",
+               tuberculo = "Tubérculos", verduras = "Verduras", frutas = "Frutas",
+               azucar = "Azúcar", cafe = "Café", especias = "Especias",
+               otros_alim = "Otros alimentos", bebidas = "Bebidas",
+               ali_fuera = "Alimentos fuera del hogar")
+
+# Revisión: 32 estados y cada uno suma 100
+stopifnot(nrow(datos) == 32,
+          all(abs(rowSums(datos[vars]) - 100) < 1e-6))
+
+datos_largo <- datos |>
+  pivot_longer(all_of(vars), names_to = "categoria", values_to = "porcentaje") |>
+  mutate(categoria = factor(etiquetas[categoria], levels = etiquetas))
+
+# Variable binaria: 1 si el estado gasta en carnes más que el promedio nacional
+promedio_carnes <- mean(datos$carnes)
+datos <- datos |>
+  mutate(carnes_alta = as.integer(carnes > promedio_carnes))
+```
+
+La base tiene **`r nrow(datos)` entidades** y **`r length(vars)` variables de gasto**, además de la clave, el nombre, la abreviatura y la **zona** (Centro, Norte o Sur). No hay datos faltantes (`r sum(is.na(datos))` NA) y en todos los estados las categorías suman 100%.
+
+Además de los porcentajes se definió una variable binaria $B$ que vale 1 si el estado gasta en carnes **más que el promedio nacional** (`r round(promedio_carnes, 2)`%) y 0 si no. Hay **`r sum(datos$carnes_alta)` estados** con $B = 1$ y **`r sum(datos$carnes_alta == 0)`** con $B = 0$. Esta variable se usa más adelante para estimar y contrastar una proporción.
+
+```{r}
+#| label: tbl-zonas
+#| tbl-cap: "Número de entidades por zona"
+
+datos |>
+  count(ZONA, name = "Entidades") |>
+  rename(Zona = ZONA) |>
+  kable()
+```
+
+# Análisis exploratorio de datos {#sec-eda}
+
+El análisis exploratorio sirve para conocer la base antes de hacer cualquier modelo: ver los valores típicos, qué tanto varían, cómo se distribuyen y si hay datos raros.
+
+## Estadística descriptiva
+
+La @tbl-desc resume cada categoría. Además de la media, la mediana y la desviación estándar, incluye los cuartiles (Q1 y Q3), el coeficiente de variación (CV, la desviación estándar entre la media, útil para comparar variables de distinto tamaño) y la asimetría (si es positiva, hay una cola larga hacia valores altos).
+
+```{r}
+#| label: tbl-desc
+#| tbl-cap: "Estadísticas descriptivas por categoría (en % del gasto en alimentos)"
+
+asimetria <- function(x) mean((x - mean(x))^3) / (mean((x - mean(x))^2))^(3 / 2)
+
+desc <- datos_largo |>
+  group_by(categoria) |>
+  summarise(media = mean(porcentaje),
+            mediana = median(porcentaje),
+            ds = sd(porcentaje),
+            q1 = quantile(porcentaje, 0.25),
+            q3 = quantile(porcentaje, 0.75),
+            minimo = min(porcentaje),
+            maximo = max(porcentaje),
+            cv = 100 * sd(porcentaje) / mean(porcentaje),
+            asim = asimetria(porcentaje),
+            .groups = "drop") |>
+  arrange(desc(media))
+
+kable(desc, digits = 2,
+      col.names = c("Categoría", "Media", "Mediana", "Desv. est.", "Q1", "Q3",
+                    "Mín.", "Máx.", "CV (%)", "Asimetría"))
+```
+
+```{r}
+#| label: fig-medias
+#| fig-cap: "Porcentaje promedio del gasto en alimentos por categoría"
+
+ggplot(desc, aes(x = reorder(categoria, media), y = media)) +
+  geom_col(fill = "#2C6E9B", width = 0.75) +
+  geom_text(aes(label = sprintf("%.1f%%", media)), hjust = -0.15, size = 3.6) +
+  coord_flip() +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.12))) +
+  labs(title = "¿En qué se gasta más en alimentos?",
+       subtitle = "Promedio de las 32 entidades federativas",
+       x = NULL, y = "% del gasto en alimentos")
+```
+
+**Interpretación.** Las categorías con mayor peso promedio son **`r desc$categoria[1]`** (`r round(desc$media[1], 1)`%), **`r desc$categoria[2]`** (`r round(desc$media[2], 1)`%) y **`r desc$categoria[3]`** (`r round(desc$media[3], 1)`%), que juntas suman cerca de la mitad del gasto (`r round(sum(desc$media[1:3]), 1)`%). Azúcar, café y especias pesan menos de 1% cada una.
+
+En dispersión relativa, pescado y azúcar tienen los CV más altos (más de 40%), es decir, su peso cambia mucho de un estado a otro. Los cereales son de las categorías más parecidas entre estados (CV de alrededor de 12%). Carnes tiene asimetría positiva (`r round(desc$asim[desc$categoria == "Carnes"], 2)`), lo que indica una cola hacia valores altos; ahí aparece el caso de Tabasco que se ve más adelante.
+
+## Forma de las distribuciones
+
+```{r}
+#| label: fig-hist
+#| fig-cap: "Histogramas con densidad estimada de cuatro categorías"
+
+datos_largo |>
+  filter(categoria %in% c("Cereales", "Carnes", "Bebidas", "Alimentos fuera del hogar")) |>
+  ggplot(aes(x = porcentaje)) +
+  geom_histogram(aes(y = after_stat(density)), bins = 10,
+                 fill = "#2C6E9B", colour = "white", alpha = 0.85) +
+  geom_density(colour = "#E08E2B", linewidth = 1) +
+  facet_wrap(~categoria, scales = "free") +
+  labs(x = "% del gasto en alimentos", y = "Densidad")
+```
+
+Cereales y alimentos fuera del hogar se ven bastante simétricos, parecidos a una campana. Carnes tiene una cola larga a la derecha.
+
+## Comparación por zona
+
+```{r}
+#| label: fig-box
+#| fig-cap: "Distribución por zona de cuatro categorías"
+#| fig-height: 5.5
+
+datos |>
+  select(ZONA, carnes, cereales, bebidas, ali_fuera) |>
+  pivot_longer(-ZONA, names_to = "categoria", values_to = "porcentaje") |>
+  mutate(categoria = factor(etiquetas[categoria], levels = etiquetas)) |>
+  ggplot(aes(x = ZONA, y = porcentaje, fill = ZONA)) +
+  geom_boxplot(alpha = 0.85, outlier.shape = 21, show.legend = FALSE) +
+  geom_jitter(width = 0.1, alpha = 0.5, size = 1.8, show.legend = FALSE) +
+  scale_fill_manual(values = colores_zona) +
+  facet_wrap(~categoria, scales = "free_y") +
+  labs(x = NULL, y = "% del gasto en alimentos")
+```
+
+El Norte gasta más en bebidas y menos en carnes; el Sur gasta más en carnes y menos fuera del hogar. En cereales las tres zonas se parecen mucho.
+
+## Valores atípicos
+
+```{r}
+#| label: tbl-atipicos
+#| tbl-cap: "Entidades atípicas en el gasto en carnes (criterio del boxplot)"
+
+datos |>
+  filter(carnes %in% boxplot.stats(carnes)$out) |>
+  select(Entidad = NOM_ENT, Zona = ZONA, `Carnes (%)` = carnes) |>
+  arrange(desc(`Carnes (%)`)) |>
+  kable(digits = 2)
+```
+
+**Tabasco** destina más de 30% a carnes, alrededor de 1.7 veces el promedio nacional (`r round(mean(datos$carnes), 1)`%). Es un dato real y no un error, así que se conserva en el análisis.
+
+
+## Mapa del gasto en alimentos por entidad {#sec-mapa}
+
+Las tablas anteriores dicen *cuánto* se gasta, pero no *dónde*. Los mapas ubican a cada entidad y permiten ver si hay patrones regionales. Primero se muestra cómo quedan repartidas las tres zonas de la base.
+
+```{r}
+#| label: fig-mapa-zonas
+#| fig-cap: "Zona a la que pertenece cada entidad federativa"
+#| fig-width: 8
+#| fig-height: 5.5
+
+mapa_mx(datos, "ZONA", color_txt = "white") +
+  scale_fill_manual(values = colores_zona, name = "Zona") +
+  labs(title = "Las tres zonas de la base")
+```
+
+Ahora el gasto en **carnes**, la categoría con más variación regional y la que se estudia con más detalle en las secciones de ANOVA y pruebas de hipótesis.
+
+```{r}
+#| label: fig-mapa-carnes
+#| fig-cap: "Porcentaje del gasto en alimentos destinado a carnes, por entidad"
+#| fig-width: 8
+#| fig-height: 5.5
+
+mapa_mx(datos, "carnes") +
+  scale_fill_gradient(low = "#FFF3E0", high = "#D6604D", name = "% en carnes") +
+  guides(fill = guide_colourbar(barwidth = 12, barheight = 0.6)) +
+  labs(title = "¿Dónde se gasta más en carnes?",
+       subtitle = sprintf("Promedio nacional: %.1f%%", promedio_carnes))
+```
+
+```{r}
+#| label: mapa-top
+top_car <- datos |> arrange(desc(carnes)) |> slice_head(n = 3) |> pull(NOM_ENT)
+bot_car <- datos |> arrange(carnes) |> slice_head(n = 3) |> pull(NOM_ENT)
+```
+
+Los tres estados con mayor porcentaje en carnes son **`r paste(top_car, collapse = ", ")`**, y los tres con menor porcentaje son **`r paste(bot_car, collapse = ", ")`**.
+
+El mapa confirma lo que se veía en los boxplots: el **Sur** concentra los porcentajes más altos de carnes, el **Norte** gasta menos en carnes y más en bebidas, y el **Sur** gasta menos fuera del hogar. La región importa, y más adelante se mide con el ANOVA y con los clusters.
+
+# Correlación y normal bivariada {#sec-cor}
+
+Hasta ahora cada categoría se estudió por separado. En esta sección se analiza cómo **se mueven juntas**. Para dos variables $(X, Y)$ la relación lineal se resume con la **covarianza** y, ya sin unidades, con la **correlación**
+
+$$
+\rho = \frac{\text{Cov}(X, Y)}{\sigma_X\,\sigma_Y}, \qquad -1 \le \rho \le 1.
+$$
+
+## Correlación entre las 15 categorías
+
+```{r}
+#| label: fig-cor
+#| fig-cap: "Matriz de correlación entre las 15 categorías de gasto"
+#| fig-width: 9
+#| fig-height: 7.5
+
+cor_mat <- cor(datos[vars])
+
+cor_long <- as.data.frame(as.table(cor_mat))
+cor_long$Var1 <- factor(etiquetas[as.character(cor_long$Var1)], levels = etiquetas)
+cor_long$Var2 <- factor(etiquetas[as.character(cor_long$Var2)], levels = rev(etiquetas))
+
+ggplot(cor_long, aes(x = Var1, y = Var2, fill = Freq)) +
+  geom_tile(colour = "white") +
+  geom_text(aes(label = sprintf("%.2f", Freq)), size = 2.6) +
+  scale_fill_gradient2(low = "#2C6E9B", mid = "white", high = "#B23A48", midpoint = 0,
+                       limits = c(-1, 1), name = "Correlación") +
+  guides(fill = guide_colourbar(barwidth = 12, barheight = 0.6)) +
+  labs(x = NULL, y = NULL) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1), panel.grid = element_blank())
+```
+
+```{r}
+#| label: tbl-cor-top
+#| tbl-cap: "Los diez pares de categorías con mayor correlación (en valor absoluto)"
+
+cor_pares <- as.data.frame(as.table(cor_mat))
+cor_pares <- cor_pares[as.integer(cor_pares$Var1) < as.integer(cor_pares$Var2), ]
+cor_pares <- cor_pares[order(-abs(cor_pares$Freq)), ][1:10, ]
+
+data.frame(Categoria_1 = unname(etiquetas[as.character(cor_pares$Var1)]),
+           Categoria_2 = unname(etiquetas[as.character(cor_pares$Var2)]),
+           r = cor_pares$Freq) |>
+  kable(digits = 3, col.names = c("Categoría 1", "Categoría 2", "Correlación"))
+```
+
+Las correlaciones negativas abundan: como las categorías suman 100%, si una pesa más en el gasto de un estado, otras tienen que pesar menos. Esta restricción se explica al final de la sección.
+
+## Normal bivariada: bebidas y verduras
+
+Se toma el par $(X, Y) = (\text{bebidas}, \text{verduras})$, que tiene una relación lineal clara. Se describe con su **vector de medias** y su **matriz de covarianzas**:
+
+$$
+\boldsymbol{\mu} = \begin{pmatrix} E[X] \\ E[Y] \end{pmatrix}, \qquad
+\boldsymbol{\Sigma} = \begin{pmatrix} \text{Var}(X) & \text{Cov}(X,Y) \\ \text{Cov}(X,Y) & \text{Var}(Y) \end{pmatrix}.
+$$
+
+Un vector se distribuye **normal bivariada**, $(X, Y) \sim N_2(\boldsymbol{\mu}, \boldsymbol{\Sigma})$, cuando su densidad es
+
+$$
+f(x, y) = \frac{1}{2\pi\sqrt{|\boldsymbol{\Sigma}|}} \exp\left\{-\tfrac{1}{2}\,(\mathbf{x}-\boldsymbol{\mu})^{\top}\boldsymbol{\Sigma}^{-1}(\mathbf{x}-\boldsymbol{\mu})\right\}.
+$$
+
+Sus curvas de nivel son **elipses**, y la forma y la inclinación de la elipse dependen de $\boldsymbol{\Sigma}$.
+
+```{r}
+#| label: vec-cont
+v2 <- datos[c("bebidas", "verduras")]
+mu_vec <- colMeans(v2)
+sigma_mat <- cov(v2)
+rho_mat <- cor(v2)
+rho_bv <- rho_mat[1, 2]
+cor_bv <- cor.test(datos$bebidas, datos$verduras)
+```
+
+```{r}
+#| label: tbl-vec
+#| tbl-cap: "Vector de medias"
+
+kable(t(mu_vec), digits = 3, col.names = c("E[bebidas]", "E[verduras]"))
+```
+
+```{r}
+#| label: tbl-sigma
+#| tbl-cap: "Matriz de covarianzas Σ"
+
+kable(sigma_mat, digits = 3)
+```
+
+```{r}
+#| label: tbl-rho
+#| tbl-cap: "Matriz de correlación ρ"
+
+kable(rho_mat, digits = 3)
+```
+
+La covarianza es **`r round(sigma_mat[1, 2], 2)`** y la correlación $\rho =$ **`r round(rho_bv, 3)`**, una relación lineal `r ifelse(rho_bv < 0, "negativa", "positiva")` fuerte: cuando bebidas sube, verduras tiende a `r ifelse(rho_bv < 0, "bajar", "subir")`. La prueba de hipótesis $H_0: \rho = 0$ da $p =$ `r fp(cor_bv$p.value)` y el intervalo de confianza al 95% para $\rho$ es [`r round(cor_bv$conf.int[1], 3)`, `r round(cor_bv$conf.int[2], 3)`].
+
+```{r}
+#| label: fig-vec
+#| fig-cap: "Nube de puntos del vector (bebidas, verduras) con elipses de confianza al 95% y 99%"
+
+ggplot(datos, aes(x = bebidas, y = verduras)) +
+  stat_ellipse(type = "norm", level = 0.99, colour = "grey70", linetype = "dotted") +
+  stat_ellipse(type = "norm", level = 0.95, colour = "grey40", linetype = "dashed") +
+  geom_point(aes(colour = ZONA), size = 3) +
+  scale_colour_manual(values = colores_zona, name = "Zona") +
+  labs(title = "Normal bivariada ajustada a (bebidas, verduras)",
+       x = "% del gasto en bebidas", y = "% del gasto en verduras")
+```
+
+La nube tiene forma inclinada hacia abajo, lo que refleja la covarianza negativa. Los estados del Norte quedan abajo a la derecha (mucho gasto en bebidas y poco en verduras) y los del Centro arriba a la izquierda.
+
+### ¿Es razonable el supuesto de normalidad bivariada?
+
+Si $(X, Y)$ es normal bivariada, la distancia de Mahalanobis al cuadrado, $d^2 = (\mathbf{x}-\boldsymbol{\mu})^{\top}\boldsymbol{\Sigma}^{-1}(\mathbf{x}-\boldsymbol{\mu})$, sigue una $\chi^2_2$. Se compara entonces con los cuantiles de esa distribución; si los puntos siguen la diagonal, el supuesto es razonable.
+
+```{r}
+#| label: fig-mahal
+#| fig-cap: "Gráfica Q-Q de las distancias de Mahalanobis contra la ji-cuadrada con 2 grados de libertad"
+#| fig-height: 4.5
+
+d2 <- mahalanobis(v2, mu_vec, sigma_mat)
+qq_mah <- data.frame(teorico = qchisq((rank(d2) - 0.5) / length(d2), df = 2),
+                     observado = d2)
+
+ggplot(qq_mah, aes(x = teorico, y = observado)) +
+  geom_abline(slope = 1, intercept = 0, colour = "#B23A48") +
+  geom_point(colour = "#2C6E9B", size = 2.5) +
+  labs(x = "Cuantiles de χ² (2 gl)", y = "Distancia de Mahalanobis al cuadrado")
+```
+
+```{r}
+#| label: mahal-sw
+sw_beb <- shapiro.test(datos$bebidas)$p.value
+sw_ver <- shapiro.test(datos$verduras)$p.value
+```
+
+Las pruebas de Shapiro-Wilk de cada variable por separado dan $p =$ `r fp(sw_beb)` para bebidas y $p =$ `r fp(sw_ver)` para verduras. `r ifelse(min(sw_beb, sw_ver) > 0.05, "Ninguna rechaza la normalidad y los puntos de la gráfica siguen razonablemente la diagonal, así que la normal bivariada es un modelo aceptable para este par.", "Alguna de las dos rechaza la normalidad, así que la normal bivariada debe tomarse solo como una aproximación para este par.")` Con 32 observaciones, esta revisión es orientativa.
+
+### Una restricción: las categorías suman 100%
+
+Si se toman las 15 categorías juntas se tiene un vector de dimensión 15. Pero como en cada estado suman 100%, la suma de sus componentes **no es aleatoria**:
+
+```{r}
+#| label: restriccion
+var_suma <- var(rowSums(datos[vars]))
+autoval <- eigen(cov(datos[vars]), only.values = TRUE)$values
+```
+
+La varianza de la suma de las 15 categorías es `r round(var_suma, 8)` (cero, porque siempre vale 100). Por eso la matriz de covarianzas de las 15 categorías es **singular**: su valor propio más pequeño es prácticamente cero (`r format(min(abs(autoval)), digits = 2, scientific = TRUE)`). Aunque hay 15 variables, solo 14 son realmente libres; la última queda determinada por las demás. Esto explica por qué hay tantas correlaciones negativas y se vuelve a ver en el PCA.
+
+
+
+# Ajuste de distribuciones por el método de momentos {#sec-mom}
+
+Antes de construir intervalos y pruebas conviene decidir **qué modelo probabilístico** describe a cada variable. Un **estimador puntual** es una función de la muestra que se usa para aproximar un parámetro. El **método de momentos** consiste en igualar los momentos teóricos de la distribución con los momentos de la muestra y despejar los parámetros:
+
+$$
+E[X] = \bar{x}, \qquad E[X^2] = \frac{1}{n}\sum_{i=1}^{n} x_i^2 \quad (\text{o, equivalentemente, } \text{Var}(X) = m_2 = \tfrac{1}{n}\sum (x_i-\bar{x})^2).
+$$
+
+Se ajustan dos modelos:
+
+- **Normal** $N(\mu, \sigma^2)$: $\hat\mu = \bar{x}$ y $\hat\sigma^2 = m_2$.
+- **Gamma** $(\alpha, \beta)$, con $E[X] = \alpha/\beta$ y $\text{Var}(X) = \alpha/\beta^2$, que sirve para variables positivas con cola larga a la derecha. Al despejar: $\hat\beta = \bar{x}/m_2$ y $\hat\alpha = \bar{x}^2/m_2$.
+
+Se comparan dos variables: **cereales**, que se ve simétrica, y **carnes**, que tiene cola larga hacia la derecha.
+
+```{r}
+#| label: momentos
+
+mom <- function(x) {
+  m1 <- mean(x)
+  m2 <- mean((x - m1)^2)           # segundo momento central (divisor n)
+  c(media = m1, var_mom = m2, alfa = m1^2 / m2, beta = m1 / m2)
+}
+
+mom_cer <- mom(datos$cereales)
+mom_car <- mom(datos$carnes)
+
+# Distancia máxima entre la distribución acumulada de los datos y la del modelo (estadístico de Kolmogorov-Smirnov).
+# Se usa solo para comparar modelos; el p-valor no es válido con parámetros estimados.
+dist_ks <- function(x, fda, ...) unname(suppressWarnings(ks.test(x, fda, ...)$statistic))
+
+ajuste <- data.frame(
+  Variable = c("Cereales", "Cereales", "Carnes", "Carnes"),
+  Modelo = c("Normal", "Gamma", "Normal", "Gamma"),
+  Parametros = c(
+    sprintf("μ = %.2f, σ² = %.2f", mom_cer["media"], mom_cer["var_mom"]),
+    sprintf("α = %.2f, β = %.3f", mom_cer["alfa"], mom_cer["beta"]),
+    sprintf("μ = %.2f, σ² = %.2f", mom_car["media"], mom_car["var_mom"]),
+    sprintf("α = %.2f, β = %.3f", mom_car["alfa"], mom_car["beta"])),
+  D = c(dist_ks(datos$cereales, "pnorm", mom_cer["media"], sqrt(mom_cer["var_mom"])),
+        dist_ks(datos$cereales, "pgamma", mom_cer["alfa"], mom_cer["beta"]),
+        dist_ks(datos$carnes, "pnorm", mom_car["media"], sqrt(mom_car["var_mom"])),
+        dist_ks(datos$carnes, "pgamma", mom_car["alfa"], mom_car["beta"]))
+)
+```
+
+```{r}
+#| label: tbl-momentos
+#| tbl-cap: "Parámetros estimados por el método de momentos y distancia entre los datos y cada modelo (D, menor es mejor ajuste)"
+
+kable(ajuste, digits = 3, col.names = c("Variable", "Modelo", "Parámetros estimados", "Distancia D"))
+```
+
+```{r}
+#| label: fig-ajuste
+#| fig-cap: "Histogramas con las densidades ajustadas por momentos (normal y gamma)"
+#| fig-width: 9
+#| fig-height: 4.5
+
+graf_ajuste <- function(v, titulo) {
+  m <- mom(datos[[v]])
+  ggplot(datos, aes(x = .data[[v]])) +
+    geom_histogram(aes(y = after_stat(density)), bins = 10,
+                   fill = "grey80", colour = "white") +
+    stat_function(aes(colour = "Normal"), fun = dnorm,
+                  args = list(mean = m[["media"]], sd = sqrt(m[["var_mom"]])), linewidth = 1) +
+    stat_function(aes(colour = "Gamma"), fun = dgamma,
+                  args = list(shape = m[["alfa"]], rate = m[["beta"]]), linewidth = 1) +
+    scale_colour_manual(values = c(Normal = "#B23A48", Gamma = "#2C6E9B"), name = "Modelo") +
+    labs(title = titulo, x = "% del gasto en alimentos", y = "Densidad")
+}
+
+g_a1 <- graf_ajuste("cereales", "Cereales")
+g_a2 <- graf_ajuste("carnes", "Carnes")
+if (gridExtra_ok) gridExtra::grid.arrange(g_a1, g_a2, ncol = 2) else { print(g_a1); print(g_a2) }
+```
+
+```{r}
+#| label: shapiro
+sw_cer <- shapiro.test(datos$cereales)$p.value
+sw_car <- shapiro.test(datos$carnes)$p.value
+```
+
+En **cereales** ambos modelos casi coinciden y siguen bien a los datos; la prueba de Shapiro-Wilk, usada solo como apoyo, da $p =$ `r fp(sw_cer)`, es decir, no hay evidencia contra la normalidad. En **carnes** la cola derecha (Tabasco) aleja a los datos de la normal ($p =$ `r fp(sw_car)` en Shapiro-Wilk, se rechaza normalidad), y la gamma, que admite asimetría, `r ifelse(ajuste$D[4] < ajuste$D[3], "se acerca más a los datos que la normal (menor distancia D)", "no mejora el ajuste de la normal (distancia D similar o mayor)")`. Por eso en las secciones siguientes los resultados basados en normalidad se aplican con más confianza a cereales que a carnes.
+
+## Momentos frente a máxima verosimilitud
+
+El otro método visto en clase es el de **máxima verosimilitud** (MV), que elige los parámetros que hacen más probable la muestra observada. Para la normal ambos métodos dan los mismos estimadores ($\hat\mu = \bar{x}$ y $\hat\sigma^2 = m_2$, con divisor $n$, que es **sesgado**; por eso en inferencia se usa $S^2$, con divisor $n-1$). Para la gamma los métodos difieren:
+
+```{r}
+#| label: tbl-mv
+#| tbl-cap: "Gamma para carnes: estimadores por momentos y por máxima verosimilitud"
+
+mv_gamma <- tryCatch({
+  if (!requireNamespace("MASS", quietly = TRUE)) stop("sin MASS")
+  suppressWarnings(MASS::fitdistr(datos$carnes, "gamma")$estimate)
+}, error = function(e) c(shape = NA_real_, rate = NA_real_))
+
+data.frame(Metodo = c("Momentos", "Máxima verosimilitud"),
+           alfa = c(mom_car[["alfa"]], unname(mv_gamma["shape"])),
+           beta = c(mom_car[["beta"]], unname(mv_gamma["rate"]))) |>
+  kable(digits = 3, col.names = c("Método", "α̂ (forma)", "β̂ (tasa)"))
+```
+
+Las dos filas no coinciden exactamente, y es lo esperado: los métodos usan información distinta de la muestra y, con solo 32 estados, sus estimaciones pueden diferir. Las ventajas de la MV (eficiencia) pesan más cuando la muestra crece.
+
+## Probabilidades con el modelo ajustado
+
+Con la normal de cereales ($\mu =$ `r round(mean(datos$cereales), 2)` y $\sigma =$ `r round(sd(datos$cereales), 2)`) se pueden calcular probabilidades y compararlas con la proporción real de estados:
+
+```{r}
+#| label: tbl-probs
+#| tbl-cap: "Probabilidades para cereales: modelo normal vs. proporción observada"
+
+xc <- datos$cereales
+mu_c <- mean(xc)
+s_c <- sd(xc)
+
+probs <- data.frame(
+  Evento = c("P(X < 13)", "P(13 ≤ X ≤ 16)", "P(X > 16)"),
+  Normal = c(pnorm(13, mu_c, s_c),
+             pnorm(16, mu_c, s_c) - pnorm(13, mu_c, s_c),
+             1 - pnorm(16, mu_c, s_c)),
+  Observada = c(mean(xc < 13),
+                mean(xc >= 13 & xc <= 16),
+                mean(xc > 16))
+)
+
+kable(probs, digits = 3, col.names = c("Evento", "Con el modelo normal", "Proporción de estados"))
+```
+
+Las probabilidades del modelo y las proporciones reales son parecidas, lo que respalda a la normal como modelo para cereales. Por ejemplo, la probabilidad de que un estado gaste **menos de 13%** en cereales es de aproximadamente `r round(pnorm(13, mu_c, s_c), 3)` según el modelo. El percentil 90 según la normal es `r round(qnorm(0.9, mu_c, s_c), 2)`%; en los datos es `r round(quantile(xc, 0.9), 2)`%.
+
+
+
+# Estimación por intervalos {#sec-ic}
+
+Hasta aquí se usaron la media y la desviación estándar de los 32 estados como si fueran los valores "verdaderos". En esta sección se tratan como **estimaciones puntuales** y se construyen **intervalos de confianza**, que dan un rango de valores plausibles para el parámetro.
+
+Un intervalo de confianza al nivel $1-\alpha$ se construye con un procedimiento que, repetido muchas veces con muestras distintas, contendría al parámetro verdadero en una proporción $1-\alpha$ de los casos. **No** significa que el parámetro tenga 95% de probabilidad de estar dentro de *este* intervalo: el parámetro es fijo y el intervalo es lo que cambia de una muestra a otra.
+
+Se trabaja con $\alpha = 0.05$ (confianza de 95%). Como los 32 estados son todos los que existen, los intervalos se leen como inferencia sobre el proceso que genera estos porcentajes (se imagina que el año observado es una muestra de lo que podría pasar), no como una muestra de una población más grande.
+
+```{r}
+#| label: ic-setup
+#| include: false
+
+options(knitr.kable.NA = "")
+alfa <- 0.05
+
+# Intervalo t para la media: devuelve media, error estándar, límites y margen
+ic_media <- function(x, nivel = 0.95) {
+  n_x <- length(x)
+  m <- mean(x)
+  ee <- sd(x) / sqrt(n_x)
+  err <- qt(1 - (1 - nivel) / 2, df = n_x - 1) * ee
+  c(media = m, ee = ee, inf = m - err, sup = m + err, margen = err)
+}
+
+# Texto para listas que pueden quedar vacías
+lista_txt <- function(v) if (length(v) == 0) "ninguna" else paste(v, collapse = ", ")
+```
+
+## Intervalo para la media
+
+Para una media con varianza desconocida el intervalo es
+
+$$
+\bar{x} \;\pm\; t_{1-\alpha/2,\;n-1}\;\frac{s}{\sqrt{n}},
+$$
+
+con $n = 32$, es decir, 31 grados de libertad y $t_{0.975,\,31} =$ `r round(qt(0.975, 31), 3)`.
+
+```{r}
+#| label: tbl-ic-media
+#| tbl-cap: "Intervalos de confianza al 95% para el gasto promedio en cada categoría (en % del gasto en alimentos)"
+
+ic_tab <- t(sapply(vars, function(v) ic_media(datos[[v]])))
+ic_tab <- data.frame(categoria = unname(etiquetas[vars]), ic_tab, row.names = NULL) |>
+  arrange(desc(media))
+
+kable(ic_tab, digits = 2,
+      col.names = c("Categoría", "Media", "Error est.", "Límite inf.", "Límite sup.", "Margen de error"))
+```
+
+```{r}
+#| label: fig-ic-media
+#| fig-cap: "Media e intervalo de confianza al 95% por categoría"
+
+ggplot(ic_tab, aes(x = reorder(categoria, media), y = media, ymin = inf, ymax = sup)) +
+  geom_pointrange(colour = "#2C6E9B", linewidth = 0.8) +
+  coord_flip() +
+  labs(title = "Gasto promedio con su intervalo de confianza",
+       subtitle = "Intervalos t al 95%, 32 entidades federativas",
+       x = NULL, y = "% del gasto en alimentos")
+```
+
+```{r}
+#| label: ic-resumen
+ic_cer <- ic_media(datos$cereales)
+ic_car <- ic_media(datos$carnes)
+amp <- ic_tab$sup - ic_tab$inf
+```
+
+**Interpretación.** Con 95% de confianza, el gasto promedio en cereales está entre **`r round(ic_cer[["inf"]], 2)`%** y **`r round(ic_cer[["sup"]], 2)`%**, y el de carnes entre **`r round(ic_car[["inf"]], 2)`%** y **`r round(ic_car[["sup"]], 2)`%**. El intervalo más angosto es el de **`r ic_tab$categoria[which.min(amp)]`** (`r round(min(amp), 2)` puntos porcentuales) y el más ancho el de **`r ic_tab$categoria[which.max(amp)]`** (`r round(max(amp), 2)` puntos). El ancho depende de la variabilidad de cada categoría, no de su tamaño promedio. El intervalo de carnes se apoya en una variable que no es normal (por Tabasco), así que conviene leerlo con más cautela.
+
+### Efecto del nivel de confianza
+
+A mayor confianza, más ancho el intervalo. Con cereales:
+
+```{r}
+#| label: tbl-ic-niveles
+#| tbl-cap: "Intervalo para la media de cereales según el nivel de confianza"
+
+ic_niv <- do.call(rbind, lapply(c(0.90, 0.95, 0.99), function(nv) {
+  r <- ic_media(datos$cereales, nv)
+  data.frame(nivel = paste0(100 * nv, "%"), inf = r[["inf"]], sup = r[["sup"]],
+             amplitud = r[["sup"]] - r[["inf"]])
+}))
+
+kable(ic_niv, digits = 3,
+      col.names = c("Confianza", "Límite inf.", "Límite sup.", "Amplitud"))
+```
+
+## Intervalo para la varianza
+
+Si los datos son normales, el intervalo para $\sigma^2$ usa la distribución ji-cuadrada:
+
+$$
+\left[\;\frac{(n-1)s^2}{\chi^2_{1-\alpha/2,\;n-1}}\;,\;\; \frac{(n-1)s^2}{\chi^2_{\alpha/2,\;n-1}}\;\right].
+$$
+
+Se aplica solo a **cereales**, porque es la variable que sí pasa la prueba de normalidad (Shapiro-Wilk con $p =$ `r fp(sw_cer)`). Este intervalo es mucho más sensible a la normalidad que el de la media.
+
+```{r}
+#| label: tbl-ic-var
+#| tbl-cap: "Intervalo de confianza al 95% para la varianza y la desviación estándar de cereales"
+
+cer <- datos$cereales
+n_cer <- length(cer)
+ic_var <- (n_cer - 1) * var(cer) / qchisq(c(0.975, 0.025), df = n_cer - 1)
+ic_sd <- sqrt(ic_var)
+
+data.frame(Parametro = c("Varianza σ²", "Desviación estándar σ"),
+           Estimacion = c(var(cer), sd(cer)),
+           Inferior = c(ic_var[1], ic_sd[1]),
+           Superior = c(ic_var[2], ic_sd[2])) |>
+  kable(digits = 3, col.names = c("Parámetro", "Estimación", "Límite inf.", "Límite sup."))
+```
+
+## Intervalo para una proporción
+
+La proporción de estados que gastan en carnes más que el promedio nacional es $\hat{p} =$ `r round(mean(datos$carnes_alta), 4)` (`r sum(datos$carnes_alta)` de 32). Con una muestra tan chica el intervalo de Wald (normal) funciona mal, así que se compara con el de Wilson y el exacto de Clopper-Pearson:
+
+```{r}
+#| label: tbl-ic-prop
+#| tbl-cap: "Intervalos de confianza al 95% para P(B = 1) según el método"
+
+ic_k <- sum(datos$carnes_alta)
+ph <- ic_k / 32
+wald <- ph + c(-1, 1) * qnorm(0.975) * sqrt(ph * (1 - ph) / 32)
+wilson <- as.numeric(prop.test(ic_k, 32)$conf.int)
+exacto <- as.numeric(binom.test(ic_k, 32)$conf.int)
+
+data.frame(Metodo = c("Wald (normal)", "Wilson (con corrección de continuidad)", "Exacto (Clopper-Pearson)"),
+           Inferior = c(wald[1], wilson[1], exacto[1]),
+           Superior = c(wald[2], wilson[2], exacto[2]),
+           Amplitud = c(diff(wald), diff(wilson), diff(exacto))) |>
+  kable(digits = 3, col.names = c("Método", "Límite inf.", "Límite sup.", "Amplitud"))
+```
+
+El intervalo exacto indica que la probabilidad de que un estado elegido al azar gaste más que el promedio en carnes está entre **`r round(exacto[1], 3)`** y **`r round(exacto[2], 3)`**.
+
+## Intervalo para la diferencia de medias: Norte vs. Sur
+
+Para comparar dos zonas se usa el intervalo de Welch, que no supone varianzas iguales. Sea $\mu_N - \mu_S$ la diferencia en el gasto promedio en carnes:
+
+```{r}
+#| label: ic-dif
+carn_n <- datos$carnes[datos$ZONA == "NORTE"]
+carn_s <- datos$carnes[datos$ZONA == "SUR"]
+ic_dif <- t.test(carn_n, carn_s)
+dif_est <- mean(carn_n) - mean(carn_s)
+```
+
+La diferencia observada es de **`r round(dif_est, 2)`** puntos porcentuales (Norte menos Sur) y su intervalo al 95% es **[`r round(ic_dif$conf.int[1], 2)`, `r round(ic_dif$conf.int[2], 2)`]**. `r ifelse(ic_dif$conf.int[1] > 0 | ic_dif$conf.int[2] < 0, "Como el intervalo no incluye al cero, hay evidencia de una diferencia real entre las dos zonas.", "Como el intervalo incluye al cero, los datos no permiten afirmar una diferencia entre las dos zonas.")` Esto se confirma con la prueba de hipótesis de la siguiente sección.
+
+
+
+# Pruebas de hipótesis {#sec-ht}
+
+Un intervalo de confianza responde "¿qué valores son plausibles?". Una prueba de hipótesis responde "¿los datos son compatibles con una afirmación concreta?". El procedimiento es siempre el mismo:
+
+1. Plantear $H_0$ (lo que se pone a prueba) y $H_1$ (la alternativa).
+2. Calcular un estadístico de prueba con los datos.
+3. Obtener el **p-valor**: la probabilidad de ver un resultado tan extremo como el observado **si $H_0$ fuera cierta**.
+4. Decidir con $\alpha = 0.05$: si $p < \alpha$, se rechaza $H_0$; si no, **no se rechaza** (que no se rechace no prueba que $H_0$ sea cierta).
+
+Todas las pruebas son bilaterales.
+
+## Prueba t para una media
+
+$$
+H_0: \mu = \mu_0 \quad \text{vs.} \quad H_1: \mu \ne \mu_0, \qquad t = \frac{\bar{x} - \mu_0}{s/\sqrt{n}} \sim t_{n-1}.
+$$
+
+Se ponen a prueba dos valores de referencia hipotéticos: que el gasto promedio en **cereales** sea de 15% y que el de **carnes** sea de 20%. Se agrega también la prueba de Wilcoxon, que no exige normalidad.
+
+```{r}
+#| label: tbl-ht-t1
+#| tbl-cap: "Prueba t de una muestra (y Wilcoxon como verificación)"
+
+res_t1 <- function(x, mu0) {
+  tt <- t.test(x, mu = mu0)
+  data.frame(media = mean(x), mu0 = mu0, t = unname(tt$statistic), gl = unname(tt$parameter),
+             p = tt$p.value, inf = tt$conf.int[1], sup = tt$conf.int[2],
+             p_wil = wilcox.test(x, mu = mu0, exact = FALSE)$p.value)
+}
+
+ht_t1 <- rbind(cbind(Variable = "Cereales", res_t1(datos$cereales, 15)),
+               cbind(Variable = "Carnes", res_t1(datos$carnes, 20)))
+
+ht_t1 |>
+  mutate(p = fp(p), p_wil = fp(p_wil)) |>
+  kable(digits = 3,
+        col.names = c("Variable", "Media muestral", "μ₀", "t", "gl", "p-valor (t)",
+                      "IC 95% inf.", "IC 95% sup.", "p-valor (Wilcoxon)"))
+```
+
+```{r}
+#| label: ht-t1-pv
+p_cer15 <- t.test(datos$cereales, mu = 15)$p.value
+p_car20 <- t.test(datos$carnes, mu = 20)$p.value
+```
+
+Para **cereales** ($H_0: \mu = 15$) el p-valor es `r fp(p_cer15)`, por lo que **`r ifelse(p_cer15 < alfa, "se rechaza", "no se rechaza")` $H_0$**. Para **carnes** ($H_0: \mu = 20$) el p-valor es `r fp(p_car20)`, por lo que **`r ifelse(p_car20 < alfa, "se rechaza", "no se rechaza")` $H_0$**. Se ve la relación con los intervalos: el valor $\mu_0$ cae fuera del intervalo de confianza exactamente cuando se rechaza $H_0$ con el mismo $\alpha$.
+
+## Prueba para una proporción
+
+Pregunta: ¿los estados se reparten por igual entre arriba y abajo del promedio en carnes? Es decir, $H_0: p = 0.5$ vs. $H_1: p \ne 0.5$. Con $n = 32$ se usa la prueba binomial exacta.
+
+```{r}
+#| label: ht-prop
+ht_bin <- binom.test(sum(datos$carnes_alta), 32, p = 0.5)
+```
+
+Se observan `r sum(datos$carnes_alta)` éxitos de 32 ($\hat{p} =$ `r round(ht_bin$estimate, 3)`) y el p-valor exacto es `r fp(ht_bin$p.value)`, así que **`r ifelse(ht_bin$p.value < alfa, "se rechaza", "no se rechaza")` $H_0$**: `r ifelse(ht_bin$p.value < alfa, "la proporción de estados sobre el promedio es distinta de 50%.", "no hay evidencia de que la proporción de estados sobre el promedio sea distinta de 50%.")`
+
+## Comparación de dos zonas: Norte vs. Sur
+
+$$
+H_0: \mu_N = \mu_S \quad \text{vs.} \quad H_1: \mu_N \ne \mu_S, \qquad t = \frac{\bar{x}_N - \bar{x}_S}{\sqrt{s_N^2/n_N + s_S^2/n_S}} \quad \text{(Welch).}
+$$
+
+Como son 15 categorías, se hacen 15 pruebas a la vez, y eso aumenta la probabilidad de rechazar por azar al menos una $H_0$ verdadera. Por eso los p-valores se corrigen con el método de **Holm**. También se incluye Wilcoxon (rangos) como verificación sin supuesto de normalidad.
+
+```{r}
+#| label: ht-norte-sur
+
+ht_ns <- do.call(rbind, lapply(vars, function(v) {
+  xn <- datos[[v]][datos$ZONA == "NORTE"]
+  xs <- datos[[v]][datos$ZONA == "SUR"]
+  tt <- t.test(xn, xs)
+  data.frame(categoria = unname(etiquetas[v]),
+             media_n = mean(xn), media_s = mean(xs), dif = mean(xn) - mean(xs),
+             t = unname(tt$statistic), gl = unname(tt$parameter), p = tt$p.value,
+             p_wil = wilcox.test(xn, xs, exact = FALSE)$p.value)
+}))
+ht_ns$p_holm <- p.adjust(ht_ns$p, method = "holm")
+ht_ns$sig <- ht_ns$p_holm < alfa
+```
+
+```{r}
+#| label: tbl-ht-ns
+#| tbl-cap: "Norte vs. Sur: prueba t de Welch en las 15 categorías (ordenadas por p-valor)"
+
+ht_ns |>
+  arrange(p) |>
+  mutate(p = fp(p), p_holm = fp(p_holm), p_wil = fp(p_wil)) |>
+  select(categoria, media_n, media_s, dif, t, gl, p, p_holm, p_wil) |>
+  kable(digits = 2,
+        col.names = c("Categoría", "Media Norte", "Media Sur", "Diferencia", "t", "gl",
+                      "p-valor", "p ajustado (Holm)", "p-valor (Wilcoxon)"))
+```
+
+```{r}
+#| label: fig-ht-ns
+#| fig-cap: "Diferencia de medias Norte − Sur por categoría (en rojo, las significativas tras la corrección de Holm)"
+
+ggplot(ht_ns, aes(x = reorder(categoria, dif), y = dif, fill = sig)) +
+  geom_col(width = 0.75) +
+  geom_hline(yintercept = 0, colour = "grey30") +
+  coord_flip() +
+  scale_fill_manual(values = c("FALSE" = "grey70", "TRUE" = "#B23A48"),
+                    labels = c("FALSE" = "No significativa", "TRUE" = "Significativa"),
+                    name = "Holm, α = 0.05") +
+  labs(x = NULL, y = "Diferencia de medias (puntos porcentuales)")
+```
+
+**Resultado.** Sin corrección, `r sum(ht_ns$p < alfa)` de las 15 categorías muestran diferencia significativa entre Norte y Sur; después de la corrección de Holm quedan `r sum(ht_ns$sig)`: **`r lista_txt(ht_ns$categoria[ht_ns$sig])`**. Las diferencias de signo positivo son categorías en las que el Norte gasta más que el Sur y las de signo negativo, lo contrario.
+
+## Independencia entre zona y gasto en carnes
+
+Para saber si la zona y el hecho de gastar en carnes más que el promedio ($B = 1$) están relacionados, se contrasta $H_0$: la zona y $B$ son independientes. La tabla de contingencia es la siguiente:
+
+```{r}
+#| label: tbl-contingencia
+#| tbl-cap: "Zona según gasto en carnes sobre el promedio nacional (número de estados)"
+
+tabla <- table(Zona = datos$ZONA,
+               `Carnes sobre el promedio` = factor(datos$carnes_alta, levels = 0:1,
+                                                   labels = c("No", "Sí")))
+kable(addmargins(tabla))
+```
+
+Con celdas tan pequeñas la prueba ji-cuadrada no es confiable, así que se usa la **prueba exacta de Fisher** y la ji-cuadrada se muestra solo como referencia.
+
+```{r}
+#| label: ht-indep
+ht_fisher <- fisher.test(tabla)
+ht_chi <- suppressWarnings(chisq.test(tabla))
+esp_min <- min(ht_chi$expected)
+```
+
+```{r}
+#| label: tbl-ht-indep
+#| tbl-cap: "Pruebas de independencia entre zona y gasto en carnes sobre el promedio"
+
+data.frame(Prueba = c("Exacta de Fisher", "Ji-cuadrada (referencia)"),
+           Estadistico = c(NA, unname(ht_chi$statistic)),
+           gl = c(NA, unname(ht_chi$parameter)),
+           p = c(fp(ht_fisher$p.value), fp(ht_chi$p.value))) |>
+  kable(digits = 3, col.names = c("Prueba", "Estadístico", "gl", "p-valor"))
+```
+
+El p-valor de Fisher es `r fp(ht_fisher$p.value)`, por lo que **`r ifelse(ht_fisher$p.value < alfa, "se rechaza la independencia", "no se rechaza la independencia")`** entre zona y gasto alto en carnes. La frecuencia esperada mínima en la ji-cuadrada es `r round(esp_min, 2)`, `r ifelse(esp_min < 5, "menor a 5, lo que confirma que esa aproximación no es confiable aquí.", "no menor a 5, así que la aproximación es razonable.")`
+
+
+
+# Análisis de varianza (ANOVA) {#sec-anova}
+
+La prueba t compara dos grupos. Para comparar las **tres zonas** a la vez se usa el ANOVA de un factor, que evita hacer varias pruebas por pares. El modelo es
+
+$$
+Y_{ij} = \mu + \tau_i + \varepsilon_{ij}, \qquad \varepsilon_{ij} \sim N(0, \sigma^2),
+$$
+
+donde $Y_{ij}$ es el gasto del estado $j$ de la zona $i$, y se contrasta
+
+$$
+H_0: \mu_{\text{Centro}} = \mu_{\text{Norte}} = \mu_{\text{Sur}} \quad \text{vs.} \quad H_1: \text{al menos una media es distinta.}
+$$
+
+El estadístico compara la variación **entre** zonas con la variación **dentro** de las zonas:
+
+$$
+F = \frac{SC_{\text{entre}}/(k-1)}{SC_{\text{dentro}}/(N-k)} \sim F_{k-1,\,N-k},
+$$
+
+con $k = 3$ zonas y $N = 32$ estados (2 y 29 grados de libertad). Como medida de tamaño del efecto se usa $\eta^2 = SC_{\text{entre}} / SC_{\text{total}}$, la proporción de la variabilidad que explica la zona.
+
+## Gasto en carnes por zona
+
+```{r}
+#| label: anova-carnes
+an_mod <- aov(carnes ~ ZONA, data = datos)
+an_s <- summary(an_mod)[[1]]
+an_sc <- an_s$`Sum Sq`
+an_F <- an_s$`F value`[1]
+an_p <- an_s$`Pr(>F)`[1]
+an_eta2 <- an_sc[1] / sum(an_sc)
+```
+
+```{r}
+#| label: tbl-anova
+#| tbl-cap: "Tabla ANOVA: gasto en carnes según la zona"
+
+data.frame(Fuente = c("Entre zonas", "Dentro de zonas (residual)", "Total"),
+           gl = c(an_s$Df, sum(an_s$Df)),
+           SC = c(an_sc, sum(an_sc)),
+           CM = c(an_s$`Mean Sq`, NA),
+           F_obs = c(an_F, NA, NA),
+           p = c(fp(an_p), NA, NA)) |>
+  kable(digits = 3, col.names = c("Fuente de variación", "gl", "Suma de cuadrados",
+                                  "Cuadrado medio", "F", "p-valor"))
+```
+
+```{r}
+#| label: fig-anova-ic
+#| fig-cap: "Gasto promedio en carnes por zona con intervalo de confianza al 95%"
+#| fig-height: 4
+
+an_ic <- do.call(rbind, lapply(levels(datos$ZONA), function(z) {
+  cbind(Zona = z, as.data.frame(t(ic_media(datos$carnes[datos$ZONA == z]))))
+}))
+
+ggplot(an_ic, aes(x = Zona, y = media, ymin = inf, ymax = sup, colour = Zona)) +
+  geom_pointrange(linewidth = 1, size = 0.8, show.legend = FALSE) +
+  scale_colour_manual(values = colores_zona) +
+  labs(x = NULL, y = "% del gasto en carnes")
+```
+
+**Resultado.** $F_{2,29} =$ **`r round(an_F, 2)`** con p-valor `r fp(an_p)`, por lo que **`r ifelse(an_p < alfa, "se rechaza", "no se rechaza")` $H_0$**: `r ifelse(an_p < alfa, "al menos una zona tiene un gasto promedio en carnes distinto.", "no hay evidencia de que las zonas difieran en gasto promedio en carnes.")` El coeficiente $\eta^2$ es **`r round(an_eta2, 3)`**, es decir, la zona explica **`r round(100 * an_eta2, 1)`%** de la variabilidad del gasto en carnes entre estados.
+
+## Verificación de supuestos
+
+El ANOVA supone residuos normales y varianzas iguales entre grupos. Se revisan con Shapiro-Wilk sobre los residuos y con las pruebas de Fligner-Killeen y Bartlett para la igualdad de varianzas (la de Fligner es más robusta a la no normalidad, que en carnes es un problema).
+
+```{r}
+#| label: tbl-anova-sup
+#| tbl-cap: "Supuestos del ANOVA para carnes"
+
+an_res <- residuals(an_mod)
+an_sw <- shapiro.test(an_res)
+an_fl <- fligner.test(carnes ~ ZONA, data = datos)
+an_ba <- bartlett.test(carnes ~ ZONA, data = datos)
+
+data.frame(Supuesto = c("Normalidad de residuos", "Varianzas iguales", "Varianzas iguales"),
+           Prueba = c("Shapiro-Wilk", "Fligner-Killeen", "Bartlett"),
+           p = c(fp(an_sw$p.value), fp(an_fl$p.value), fp(an_ba$p.value)),
+           Resultado = c(ifelse(an_sw$p.value < alfa, "No se cumple", "Se cumple"),
+                         ifelse(an_fl$p.value < alfa, "No se cumple", "Se cumple"),
+                         ifelse(an_ba$p.value < alfa, "No se cumple", "Se cumple"))) |>
+  kable(col.names = c("Supuesto", "Prueba", "p-valor", "Resultado (α = 0.05)"))
+```
+
+```{r}
+#| label: fig-anova-res
+#| fig-cap: "Diagnóstico de residuos del ANOVA de carnes"
+#| fig-width: 9
+#| fig-height: 4
+
+an_df <- data.frame(ajustado = fitted(an_mod), residuo = an_res)
+
+g_qq <- ggplot(an_df, aes(sample = residuo)) +
+  stat_qq(colour = "#2C6E9B") +
+  stat_qq_line(colour = "#B23A48") +
+  labs(title = "Gráfica Q-Q de los residuos", x = "Cuantiles teóricos", y = "Residuos")
+
+g_rv <- ggplot(an_df, aes(x = ajustado, y = residuo)) +
+  geom_jitter(width = 0.05, colour = "#2C6E9B", size = 2) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  labs(title = "Residuos vs. valores ajustados", x = "Media de la zona", y = "Residuos")
+
+if (gridExtra_ok) gridExtra::grid.arrange(g_qq, g_rv, ncol = 2) else { print(g_qq); print(g_rv) }
+```
+
+Si algún supuesto no se cumple (en carnes es probable por el caso de Tabasco), el resultado del ANOVA se confirma con la prueba no paramétrica de **Kruskal-Wallis**, que compara rangos:
+
+```{r}
+#| label: an-kw
+an_kw <- kruskal.test(carnes ~ ZONA, data = datos)
+```
+
+Kruskal-Wallis da $H =$ `r round(an_kw$statistic, 2)` con p-valor `r fp(an_kw$p.value)`, por lo que `r ifelse((an_kw$p.value < alfa) == (an_p < alfa), "llega a la misma conclusión que el ANOVA, lo que da confianza en el resultado.", "llega a una conclusión distinta a la del ANOVA, así que el resultado debe tomarse con cautela.")`
+
+::: {.callout-note title="Anexo: ¿qué es la prueba de Kruskal-Wallis y cómo se usa?" collapse="true"}
+
+**¿Qué es?** Es la alternativa no paramétrica al ANOVA de un factor. En lugar de comparar *medias*, compara la **posición** (el rango) que ocupan las observaciones de cada grupo cuando se ordenan todas juntas de menor a mayor. Por eso no exige normalidad de los residuos ni varianzas iguales, y casi no le afectan los valores atípicos (como Tabasco en carnes).
+
+**¿Cuándo se usa?**
+
+- Cuando el ANOVA incumple la normalidad o la homogeneidad de varianzas.
+- Cuando hay valores atípicos importantes o la variable es ordinal.
+- Cuando los grupos son pequeños, como aquí (32 estados repartidos en tres zonas).
+
+**Hipótesis.**
+
+$$
+H_0:\ \text{las tres zonas tienen la misma distribución del gasto en carnes}
+\qquad
+H_1:\ \text{al menos una zona tiende a tener valores distintos}
+$$
+
+Si las distribuciones de los grupos tienen forma parecida, la comparación equivale a comparar medianas.
+
+**Cómo se calcula.**
+
+1. Se juntan las $N$ observaciones y se ordenan de menor a mayor, asignando rangos $1, 2, \dots, N$ (a los empates se les da el rango promedio).
+2. Se suman los rangos de cada grupo, $R_i$, y se calcula el estadístico:
+
+$$
+H = \frac{12}{N(N+1)} \sum_{i=1}^{k} \frac{R_i^{2}}{n_i} \; - \; 3(N+1)
+$$
+
+donde $k$ es el número de grupos y $n_i$ el tamaño de cada uno. Si hay empates, $H$ se divide entre un factor de corrección $C = 1 - \frac{\sum (t^3 - t)}{N^3 - N}$, con $t$ el tamaño de cada bloque de valores repetidos.
+
+3. Bajo $H_0$, $H$ sigue aproximadamente una ji-cuadrada con $k-1$ grados de libertad. Aquí, $k - 1 = 2$.
+
+**Cómo se interpreta.** Si el p-valor es menor que $\alpha$, se rechaza $H_0$. Si los grupos fueran iguales, los **rangos medios** de cada zona serían parecidos al rango medio global, $(N+1)/2$. Cuanto más se alejen de ese valor, mayor será $H$.
+
+```{r}
+#| label: an-kw-anexo
+#| tbl-cap: "Rangos del gasto en carnes por zona (base de la prueba de Kruskal-Wallis)"
+
+kw_rango <- rank(datos$carnes)                      # rangos globales (empates = promedio)
+kw_N     <- nrow(datos)
+kw_R     <- as.numeric(tapply(kw_rango, datos$ZONA, sum))
+kw_n     <- as.numeric(table(datos$ZONA))
+
+data.frame(Zona = levels(datos$ZONA),
+           n = kw_n,
+           Suma_rangos = kw_R,
+           Rango_medio = kw_R / kw_n) |>
+  kable(digits = 2, col.names = c("Zona", "n", "Suma de rangos", "Rango medio"))
+
+# H calculado a mano (con corrección por empates) para comparar con kruskal.test()
+kw_t   <- table(datos$carnes)
+kw_C   <- 1 - sum(kw_t^3 - kw_t) / (kw_N^3 - kw_N)
+kw_H   <- (12 / (kw_N * (kw_N + 1)) * sum(kw_R^2 / kw_n) - 3 * (kw_N + 1)) / kw_C
+```
+
+Si todas las zonas fueran iguales, el rango medio de cada una estaría cerca de $(N+1)/2 =$ `r (kw_N + 1) / 2`. El cálculo manual da $H =$ `r round(kw_H, 2)`, que coincide con el resultado de `kruskal.test()` ($H =$ `r round(an_kw$statistic, 2)`, gl = `r an_kw$parameter`, p-valor `r fp(an_kw$p.value)`). Con $\alpha =$ `r alfa`, `r ifelse(an_kw$p.value < alfa, "se rechaza H₀: al menos una zona se comporta distinto.", "no se rechaza H₀: no hay evidencia de diferencias entre zonas.")`
+
+**Limitaciones y qué sigue.**
+
+- Solo indica que *alguna* zona difiere, no *cuál*. Para saberlo se usa una prueba por pares, como **Dunn** con ajuste de Holm o Bonferroni, o Wilcoxon por pares.
+- Es un poco menos potente que el ANOVA cuando los supuestos sí se cumplen.
+- Supone observaciones independientes y que las zonas tienen distribuciones de forma similar.
+
+**En R:** `kruskal.test(variable ~ grupo, data = datos)`.
+
+:::
+
+## Comparaciones múltiples (Tukey)
+
+El ANOVA solo dice si **alguna** zona es distinta. Para saber **cuáles**, se usa la prueba de Tukey (HSD), que controla el error al hacer las tres comparaciones por pares.
+
+```{r}
+#| label: tbl-tukey
+#| tbl-cap: "Comparaciones por pares de Tukey para el gasto en carnes"
+
+an_tuk <- as.data.frame(TukeyHSD(an_mod)$ZONA)
+an_tuk$comparacion <- rownames(an_tuk)
+
+data.frame(Comparacion = an_tuk$comparacion,
+           Diferencia = an_tuk$diff,
+           Inferior = an_tuk$lwr,
+           Superior = an_tuk$upr,
+           p = fp(an_tuk$`p adj`)) |>
+  kable(digits = 2, col.names = c("Comparación", "Diferencia de medias", "IC 95% inf.", "IC 95% sup.", "p ajustado"))
+```
+
+```{r}
+#| label: fig-tukey
+#| fig-cap: "Intervalos de Tukey al 95% para las diferencias entre zonas"
+#| fig-height: 3.5
+
+ggplot(an_tuk, aes(x = comparacion, y = diff, ymin = lwr, ymax = upr)) +
+  geom_pointrange(colour = "#2C6E9B", linewidth = 0.9) +
+  geom_hline(yintercept = 0, linetype = "dashed", colour = "#B23A48") +
+  coord_flip() +
+  labs(x = NULL, y = "Diferencia de medias en % del gasto en carnes")
+```
+
+```{r}
+#| label: an-tuk-txt
+tuk_sig <- an_tuk$comparacion[an_tuk$`p adj` < alfa]
+```
+
+Pares con diferencia significativa (intervalo que no incluye el cero): **`r lista_txt(tuk_sig)`**.
+
+## ANOVA en las 15 categorías
+
+Se repite el ANOVA para cada categoría. Como son 15 pruebas, también se ajustan los p-valores con Holm.
+
+```{r}
+#| label: tbl-anova-todas
+#| tbl-cap: "ANOVA de un factor (zona) para cada categoría de gasto"
+
+an_todas <- do.call(rbind, lapply(vars, function(v) {
+  tmp <- data.frame(y = datos[[v]], zona = datos$ZONA)
+  s <- summary(aov(y ~ zona, data = tmp))[[1]]
+  data.frame(categoria = unname(etiquetas[v]),
+             F_obs = s$`F value`[1],
+             p = s$`Pr(>F)`[1],
+             eta2 = 100 * s$`Sum Sq`[1] / sum(s$`Sum Sq`),
+             p_kw = kruskal.test(y ~ zona, data = tmp)$p.value)
+}))
+an_todas$p_holm <- p.adjust(an_todas$p, method = "holm")
+
+an_todas |>
+  arrange(p) |>
+  mutate(p = fp(p), p_holm = fp(p_holm), p_kw = fp(p_kw)) |>
+  select(categoria, F_obs, eta2, p, p_holm, p_kw) |>
+  kable(digits = 2,
+        col.names = c("Categoría", "F", "η² (% explicado por la zona)", "p-valor",
+                      "p ajustado (Holm)", "p-valor (Kruskal-Wallis)"))
+```
+
+La zona tiene un efecto significativo (con Holm) en `r sum(an_todas$p_holm < alfa)` de las 15 categorías: **`r lista_txt(an_todas$categoria[an_todas$p_holm < alfa])`**. La categoría con mayor porcentaje de variabilidad explicado por la zona es **`r an_todas$categoria[which.max(an_todas$eta2)]`** (`r round(max(an_todas$eta2), 1)`%).
+
+
+
+# Análisis de componentes principales (PCA) {#sec-pca}
+
+Con 15 categorías es difícil ver el patrón completo. El **PCA** construye nuevas variables, las **componentes principales**, que son combinaciones lineales de las originales, no están correlacionadas entre sí y están ordenadas por la varianza que capturan:
+
+$$
+PC_j = a_{j1} Z_1 + a_{j2} Z_2 + \dots + a_{j,15} Z_{15},
+$$
+
+donde $Z_k$ es la categoría $k$ estandarizada y $a_{jk}$ son las **cargas** (*loadings*). La varianza de $PC_j$ es su **valor propio** $\lambda_j$, y el **porcentaje de varianza explicada** es
+
+$$
+\%\text{Var}_j = 100 \cdot \frac{\lambda_j}{\sum_k \lambda_k}.
+$$
+
+Se estandarizan las variables antes (PCA sobre la matriz de correlaciones) porque las categorías están en escalas muy distintas: cereales ronda los dos dígitos y azúcar no llega a 1%, y sin estandarizar las grandes dominarían el resultado.
+
+```{r}
+#| label: pca-calc
+pca_x <- as.matrix(datos[vars])
+rownames(pca_x) <- datos$NOM_ENT
+
+pca_res <- prcomp(pca_x, center = TRUE, scale. = TRUE)
+
+pca_eig <- pca_res$sdev^2
+pca_pct <- 100 * pca_eig / sum(pca_eig)
+pca_acum <- cumsum(pca_pct)
+
+n_kaiser <- sum(pca_eig > 1)
+n_80 <- which(pca_acum >= 80)[1]
+```
+
+## Varianza explicada
+
+```{r}
+#| label: tbl-pca-var
+#| tbl-cap: "Valores propios y porcentaje de varianza explicada por cada componente"
+
+data.frame(Componente = paste0("PC", seq_along(pca_eig)),
+           Eigen = pca_eig, Pct = pca_pct, Acum = pca_acum) |>
+  kable(digits = 3, col.names = c("Componente", "Valor propio", "% de varianza", "% acumulado"))
+```
+
+```{r}
+#| label: fig-scree
+#| fig-cap: "Gráfica de sedimentación: % de varianza explicada y % acumulado"
+
+pca_df <- data.frame(pc = factor(paste0("PC", seq_along(pca_pct)), levels = paste0("PC", seq_along(pca_pct))),
+                     pct = pca_pct, acum = pca_acum)
+
+ggplot(pca_df, aes(x = pc)) +
+  geom_col(aes(y = pct), fill = "#2C6E9B", width = 0.7) +
+  geom_line(aes(y = acum, group = 1), colour = "#E08E2B", linewidth = 1) +
+  geom_point(aes(y = acum), colour = "#E08E2B", size = 2) +
+  geom_hline(yintercept = 80, linetype = "dashed", colour = "grey40") +
+  labs(subtitle = "Barras: % de cada componente · Línea naranja: % acumulado · Punteada: 80%",
+       x = NULL, y = "% de varianza") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+**Interpretación.** PC1 explica **`r round(pca_pct[1], 1)`%** de la varianza total y PC2 **`r round(pca_pct[2], 1)`%**, para un acumulado de **`r round(pca_acum[2], 1)`%** con dos componentes y **`r round(pca_acum[3], 1)`%** con tres. Según el criterio de Kaiser (valor propio mayor a 1) se retendrían **`r n_kaiser`** componentes y se necesitan **`r n_80`** para llegar a 80% de la varianza.
+
+Además, el último valor propio es prácticamente cero (`r format(pca_eig[length(pca_eig)], digits = 2, scientific = TRUE)`). No es un error: es la consecuencia de que las 15 categorías suman 100%, lo que ya vimos con la matriz de covarianzas singular. Hay a lo sumo 14 componentes con información.
+
+## Cargas y contribución de las variables
+
+```{r}
+#| label: tbl-pca-cargas
+#| tbl-cap: "Cargas de las categorías en las primeras tres componentes"
+
+pca_rot <- pca_res$rotation[, 1:3]
+
+data.frame(Categoria = unname(etiquetas[rownames(pca_rot)]), pca_rot, row.names = NULL) |>
+  arrange(desc(abs(PC1))) |>
+  kable(digits = 3, col.names = c("Categoría", "PC1", "PC2", "PC3"))
+```
+
+La **contribución** de cada variable a una componente es $100\,a_{jk}^2$, y suma 100% en cada componente. Indica qué variables "construyen" cada eje:
+
+```{r}
+#| label: fig-pca-contrib
+#| fig-cap: "Contribución (%) de cada categoría a PC1 y PC2"
+#| fig-height: 5.5
+
+pca_contrib <- data.frame(categoria = rep(unname(etiquetas[rownames(pca_rot)]), 2),
+                          pc = rep(c("PC1", "PC2"), each = nrow(pca_rot)),
+                          contrib = c(100 * pca_rot[, 1]^2, 100 * pca_rot[, 2]^2))
+
+ggplot(pca_contrib, aes(x = reorder(categoria, contrib), y = contrib)) +
+  geom_col(fill = "#2C6E9B", width = 0.75) +
+  coord_flip() +
+  facet_wrap(~pc) +
+  labs(x = NULL, y = "Contribución (%)")
+```
+
+```{r}
+#| label: pca-top
+pca_top <- function(j, k = 3) {
+  l <- sort(pca_res$rotation[, j])
+  list(neg = unname(etiquetas[names(head(l, k))]),
+       pos = unname(etiquetas[names(tail(l, k))]))
+}
+t1 <- pca_top(1)
+t2 <- pca_top(2)
+```
+
+**Lectura de los ejes.** (El signo de una componente es arbitrario; lo que importa es qué variables van en lados opuestos.) **PC1** opone `r lista_txt(rev(t1$pos))` (cargas positivas más altas) contra `r lista_txt(t1$neg)` (cargas negativas más fuertes). **PC2** opone `r lista_txt(rev(t2$pos))` contra `r lista_txt(t2$neg)`.
+
+## Estados en el plano de las dos primeras componentes
+
+```{r}
+#| label: fig-biplot
+#| fig-cap: "Biplot: estados (puntos) y categorías (flechas) en PC1 y PC2"
+#| fig-width: 9
+#| fig-height: 6.5
+
+pca_sc <- data.frame(pca_res$x[, 1:3], NOM_ENT = datos$NOM_ENT, ZONA = datos$ZONA)
+pca_ld <- data.frame(pca_res$rotation[, 1:2], var = unname(etiquetas[rownames(pca_res$rotation)]))
+
+esc <- 0.8 * min(max(abs(pca_sc$PC1)) / max(abs(pca_ld$PC1)),
+                 max(abs(pca_sc$PC2)) / max(abs(pca_ld$PC2)))
+
+ggplot() +
+  geom_hline(yintercept = 0, colour = "grey80") +
+  geom_vline(xintercept = 0, colour = "grey80") +
+  geom_segment(data = pca_ld, aes(x = 0, y = 0, xend = PC1 * esc, yend = PC2 * esc),
+               arrow = grid::arrow(length = grid::unit(0.18, "cm")), colour = "grey45") +
+  geom_text(data = pca_ld, aes(x = PC1 * esc * 1.08, y = PC2 * esc * 1.08, label = var),
+            colour = "grey25", size = 3, fontface = "italic") +
+  geom_point(data = pca_sc, aes(x = PC1, y = PC2, colour = ZONA), size = 3) +
+  geom_text(data = pca_sc, aes(x = PC1, y = PC2, label = NOM_ENT, colour = ZONA),
+            size = 2.8, vjust = -0.9, check_overlap = TRUE, show.legend = FALSE) +
+  scale_colour_manual(values = colores_zona, name = "Zona") +
+  labs(x = sprintf("PC1 (%.1f%% de la varianza)", pca_pct[1]),
+       y = sprintf("PC2 (%.1f%% de la varianza)", pca_pct[2]))
+```
+
+```{r}
+#| label: tbl-pca-zona
+#| tbl-cap: "Puntuación media por zona en PC1 y PC2, y % de la variabilidad de cada componente explicada por la zona"
+
+eta2_pc <- function(y, g) {
+  s <- summary(aov(y ~ g))[[1]]
+  100 * s$`Sum Sq`[1] / sum(s$`Sum Sq`)
+}
+
+pca_zona <- aggregate(cbind(PC1, PC2) ~ ZONA, data = pca_sc, FUN = mean)
+pca_zona <- rbind(pca_zona,
+                  data.frame(ZONA = "% explicado por la zona (η²)",
+                             PC1 = eta2_pc(pca_sc$PC1, pca_sc$ZONA),
+                             PC2 = eta2_pc(pca_sc$PC2, pca_sc$ZONA)))
+kable(pca_zona, digits = 2, col.names = c("Zona", "PC1", "PC2"))
+```
+
+Las componentes principales recuperan buena parte de la estructura regional que se veía en los boxplots: si las zonas ocupan regiones distintas del plano, la zona explica una parte importante de la variabilidad de PC1 (`r round(eta2_pc(pca_sc$PC1, pca_sc$ZONA), 1)`%) y de PC2 (`r round(eta2_pc(pca_sc$PC2, pca_sc$ZONA), 1)`%).
+
+**Advertencia.** Los datos son composicionales (suman 100%), así que las correlaciones negativas son en parte forzadas: si una categoría sube, otra debe bajar. El PCA sirve para describir y resumir, pero sus ejes no deben leerse como causas.
+
+
+
+# Análisis de conglomerados (clusters) {#sec-cluster}
+
+El objetivo es agrupar los estados con **perfiles de gasto parecidos**, sin usar la zona. Si los grupos que salen coinciden con las zonas, la geografía explica el patrón; si no, hay otra estructura.
+
+Se trabaja con las 15 categorías estandarizadas (media 0 y desviación 1), para que ninguna domine la distancia euclidiana.
+
+```{r}
+#| label: cl-prep
+cl_z <- scale(as.matrix(datos[vars]))
+rownames(cl_z) <- datos$NOM_ENT
+cl_d <- dist(cl_z)
+
+# Dendrograma jerárquico con método de Ward
+cl_hc <- hclust(cl_d, method = "ward.D2")
+
+# Silueta promedio: qué tan bien separado está cada estado de los otros grupos (entre -1 y 1)
+sil_prom <- function(grupo, d) {
+  dm <- as.matrix(d)
+  g <- unique(grupo)
+  s <- sapply(seq_along(grupo), function(i) {
+    mismo <- grupo == grupo[i]
+    if (sum(mismo) == 1) return(0)
+    a <- sum(dm[i, mismo]) / (sum(mismo) - 1)
+    b <- min(sapply(setdiff(g, grupo[i]), function(h) mean(dm[i, grupo == h])))
+    (b - a) / max(a, b)
+  })
+  mean(s)
+}
+
+# Índice de Rand ajustado: coincidencia entre dos agrupamientos (1 = idénticos, 0 = azar)
+ari <- function(a, b) {
+  tt <- table(a, b)
+  s_ij <- sum(choose(tt, 2))
+  s_a <- sum(choose(rowSums(tt), 2))
+  s_b <- sum(choose(colSums(tt), 2))
+  n_t <- choose(sum(tt), 2)
+  esp <- s_a * s_b / n_t
+  (s_ij - esp) / (0.5 * (s_a + s_b) - esp)
+}
+```
+
+## ¿Cuántos grupos?
+
+Se evalúan de 2 a 6 grupos con k-medias, con tres criterios: la suma de cuadrados dentro de los grupos (método del codo), el **porcentaje de la variabilidad total que explican los grupos** ($SC_{\text{entre}}/SC_{\text{total}}$) y la silueta promedio.
+
+```{r}
+#| label: cl-eval
+set.seed(2024)
+
+cl_eval <- do.call(rbind, lapply(2:6, function(k) {
+  km_k <- kmeans(cl_z, centers = k, nstart = 50)
+  data.frame(k = k,
+             wss = km_k$tot.withinss,
+             pct_entre = 100 * km_k$betweenss / km_k$totss,
+             sil_km = sil_prom(km_k$cluster, cl_d),
+             sil_hc = sil_prom(cutree(cl_hc, k), cl_d))
+}))
+
+# Se elige el k con mayor silueta en k-medias (puede fijarse a mano, por ejemplo cl_k <- 3)
+cl_k <- cl_eval$k[which.max(cl_eval$sil_km)]
+```
+
+```{r}
+#| label: tbl-cl-eval
+#| tbl-cap: "Criterios para elegir el número de grupos"
+
+kable(cl_eval, digits = 3,
+      col.names = c("k", "Suma de cuadrados dentro", "% variabilidad explicada por los grupos",
+                    "Silueta (k-medias)", "Silueta (jerárquico)"))
+```
+
+```{r}
+#| label: fig-cl-eval
+#| fig-cap: "Método del codo y silueta promedio según el número de grupos"
+#| fig-width: 9
+#| fig-height: 4
+
+g_codo <- ggplot(cl_eval, aes(x = k, y = wss)) +
+  geom_line(colour = "#2C6E9B", linewidth = 1) +
+  geom_point(colour = "#2C6E9B", size = 2.5) +
+  geom_point(data = cl_eval[cl_eval$k == cl_k, ], colour = "#B23A48", size = 4) +
+  labs(title = "Codo", x = "Número de grupos k", y = "Suma de cuadrados dentro")
+
+g_sil <- ggplot(cl_eval, aes(x = k, y = sil_km)) +
+  geom_line(colour = "#E08E2B", linewidth = 1) +
+  geom_point(colour = "#E08E2B", size = 2.5) +
+  geom_point(data = cl_eval[cl_eval$k == cl_k, ], colour = "#B23A48", size = 4) +
+  labs(title = "Silueta promedio (k-medias)", x = "Número de grupos k", y = "Silueta")
+
+if (gridExtra_ok) gridExtra::grid.arrange(g_codo, g_sil, ncol = 2) else { print(g_codo); print(g_sil) }
+```
+
+La silueta más alta se obtiene con **k = `r cl_k`** grupos (silueta de `r round(max(cl_eval$sil_km), 3)`), que es el valor que se usa en adelante.
+
+## Agrupamiento jerárquico
+
+El dendrograma muestra cómo se van uniendo los estados: cada unión es más "costosa" (distancia mayor) conforme se suben niveles. El método de Ward une, en cada paso, los grupos que menos aumentan la varianza interna.
+
+```{r}
+#| label: fig-dendro
+#| fig-cap: "Dendrograma (método de Ward) con el corte en k grupos"
+#| fig-width: 9
+#| fig-height: 5.5
+
+cl_cols <- c("#1B9E77", "#D95F02", "#7570B3", "#E7298A", "#66A61E", "#E6AB02")
+
+plot(cl_hc, cex = 0.7, hang = -1, main = "Dendrograma de las entidades federativas",
+     xlab = "", sub = "", ylab = "Distancia (Ward)")
+rect.hclust(cl_hc, k = cl_k, border = cl_cols[1:cl_k])
+```
+
+## K-medias
+
+```{r}
+#| label: cl-km
+set.seed(2024)
+cl_km <- kmeans(cl_z, centers = cl_k, nstart = 100)
+
+# Se reordenan las etiquetas según la media de PC1 para que "Cluster 1, 2, ..." sea reproducible
+cl_orden <- order(tapply(pca_res$x[, 1], cl_km$cluster, mean))
+cl_lab <- match(cl_km$cluster, cl_orden)
+
+datos$cluster <- factor(cl_lab, levels = seq_len(cl_k), labels = paste("Cluster", seq_len(cl_k)))
+cl_cols_n <- setNames(cl_cols[1:cl_k], levels(datos$cluster))
+
+cl_pct_entre <- 100 * cl_km$betweenss / cl_km$totss
+cl_sil <- sil_prom(cl_lab, cl_d)
+cl_ari <- ari(cl_lab, cutree(cl_hc, cl_k))
+```
+
+Con k = `r cl_k`, los grupos explican **`r round(cl_pct_entre, 1)`%** de la variabilidad total de los datos estandarizados (el `r round(100 - cl_pct_entre, 1)`% restante es variación dentro de los grupos) y la silueta promedio es de `r round(cl_sil, 3)`. El índice de Rand ajustado entre k-medias y el corte del dendrograma es de `r round(cl_ari, 3)` (1 sería coincidencia total), `r ifelse(cl_ari > 0.7, "así que los dos métodos producen grupos muy parecidos.", "así que los dos métodos agrupan de forma distinta, lo que indica que la estructura de grupos no es muy firme.")`
+
+### Tamaño de los grupos (%)
+
+```{r}
+#| label: tbl-cl-tam
+#| tbl-cap: "Tamaño de cada cluster y estados que lo integran"
+
+cl_tam <- data.frame(Cluster = levels(datos$cluster),
+                     Estados = as.integer(table(datos$cluster)))
+cl_tam$Pct <- 100 * cl_tam$Estados / sum(cl_tam$Estados)
+cl_tam$Lista <- sapply(cl_tam$Cluster, function(g) paste(datos$NOM_ENT[datos$cluster == g], collapse = ", "))
+
+rbind(cl_tam, data.frame(Cluster = "Total", Estados = sum(cl_tam$Estados),
+                         Pct = sum(cl_tam$Pct), Lista = "")) |>
+  kable(digits = 1, col.names = c("Cluster", "Estados", "% de los estados", "Entidades"))
+```
+
+### Composición por zona (%)
+
+```{r}
+#| label: tbl-cl-zona
+#| tbl-cap: "Porcentaje de cada cluster que pertenece a cada zona (cada fila suma 100%)"
+
+cl_zona <- table(Cluster = datos$cluster, Zona = datos$ZONA)
+kable(round(100 * prop.table(cl_zona, 1), 1))
+```
+
+```{r}
+#| label: tbl-cl-zona2
+#| tbl-cap: "Porcentaje de cada zona que cae en cada cluster (cada columna suma 100%)"
+
+kable(round(100 * prop.table(cl_zona, 2), 1))
+```
+
+```{r}
+#| label: cl-fisher
+set.seed(2024)
+cl_fisher <- fisher.test(cl_zona, simulate.p.value = TRUE, B = 10000)
+```
+
+La prueba exacta de Fisher (con simulación) para la asociación entre cluster y zona da $p =$ `r fp(cl_fisher$p.value)`: `r ifelse(cl_fisher$p.value < alfa, "los grupos que salen de los datos están asociados con la zona geográfica, aunque no coinciden perfectamente con ella.", "no hay evidencia de que los grupos estén asociados con la zona geográfica.")`
+
+## Perfil de cada cluster
+
+Los promedios por cluster, en las unidades originales (% del gasto), permiten describir qué distingue a cada grupo:
+
+```{r}
+#| label: tbl-cl-perfil
+#| tbl-cap: "Gasto promedio (%) por categoría en cada cluster, junto con el promedio nacional"
+
+cl_perfil <- t(sapply(levels(datos$cluster), function(g) colMeans(datos[datos$cluster == g, vars])))
+cl_perfil_t <- cbind(t(cl_perfil), Nacional = colMeans(datos[vars]))
+rownames(cl_perfil_t) <- unname(etiquetas[rownames(cl_perfil_t)])
+
+kable(cl_perfil_t, digits = 2)
+```
+
+```{r}
+#| label: fig-cl-heat
+#| fig-cap: "Perfil de cada cluster: desviaciones (en desviaciones estándar) respecto al promedio nacional"
+#| fig-height: 6
+
+cl_zc <- t(sapply(levels(datos$cluster), function(g) colMeans(cl_z[datos$cluster == g, , drop = FALSE])))
+
+cl_heat <- as.data.frame(as.table(cl_zc))
+cl_heat$Var2 <- factor(etiquetas[as.character(cl_heat$Var2)], levels = rev(unname(etiquetas)))
+
+ggplot(cl_heat, aes(x = Var1, y = Var2, fill = Freq)) +
+  geom_tile(colour = "white") +
+  geom_text(aes(label = sprintf("%.1f", Freq)), size = 3.3) +
+  scale_fill_gradient2(low = "#2C6E9B", mid = "white", high = "#B23A48", midpoint = 0,
+                       name = "Desv. est.") +
+  labs(x = NULL, y = NULL)
+```
+
+```{r}
+#| label: cl-desc
+#| results: asis
+
+cat("\n")
+for (g in levels(datos$cluster)) {
+  z <- cl_zc[g, ]
+  alto <- unname(etiquetas[names(sort(z, decreasing = TRUE))[1:3]])
+  bajo <- unname(etiquetas[names(sort(z))[1:2]])
+  n_g <- sum(datos$cluster == g)
+  cat(sprintf("- **%s** (%d estados, %.1f%%): gasto superior al promedio en %s; inferior en %s.\n",
+              g, n_g, 100 * n_g / nrow(datos), paste(alto, collapse = ", "), paste(bajo, collapse = ", ")))
+}
+cat("\n")
+```
+
+## Los grupos en el plano del PCA
+
+```{r}
+#| label: fig-cl-pca
+#| fig-cap: "Clusters sobre las dos primeras componentes principales"
+#| fig-width: 9
+#| fig-height: 6.5
+
+cl_df <- data.frame(PC1 = pca_res$x[, 1], PC2 = pca_res$x[, 2],
+                    NOM_ENT = datos$NOM_ENT, cluster = datos$cluster, ZONA = datos$ZONA)
+
+cl_hull <- do.call(rbind, lapply(split(cl_df, cl_df$cluster), function(d) d[chull(d$PC1, d$PC2), ]))
+
+ggplot(cl_df, aes(x = PC1, y = PC2)) +
+  geom_polygon(data = cl_hull, aes(fill = cluster, colour = cluster), alpha = 0.15, show.legend = FALSE) +
+  geom_point(aes(colour = cluster, shape = ZONA), size = 3) +
+  geom_text(aes(label = NOM_ENT, colour = cluster), size = 2.8, vjust = -0.9,
+            check_overlap = TRUE, show.legend = FALSE) +
+  scale_colour_manual(values = cl_cols_n, name = "Cluster") +
+  scale_fill_manual(values = cl_cols_n) +
+  scale_shape_manual(values = c(CENTRO = 16, NORTE = 17, SUR = 15), name = "Zona") +
+  labs(x = sprintf("PC1 (%.1f%% de la varianza)", pca_pct[1]),
+       y = sprintf("PC2 (%.1f%% de la varianza)", pca_pct[2]))
+```
+
+El color indica el cluster y la forma del punto la zona. Los dos primeros componentes capturan el `r round(pca_acum[2], 1)`% de la varianza, por lo que el plano muestra una parte importante, pero no toda, de la separación entre grupos.
+
+### Comparación con el agrupamiento jerárquico
+
+```{r}
+#| label: tbl-cl-comp
+#| tbl-cap: "K-medias (filas) contra el corte del dendrograma (columnas)"
+
+kable(table(`K-medias` = datos$cluster, Jerarquico = paste("Grupo", cutree(cl_hc, cl_k))))
+```
+
+
+## Los clusters en el mapa
+
+Finalmente se llevan los grupos al mapa. Si los clusters siguen la geografía, los estados de un mismo color deberían quedar juntos.
+
+```{r}
+#| label: fig-mapa-cluster
+#| fig-cap: "Cluster al que pertenece cada entidad federativa (k-medias)"
+#| fig-width: 8
+#| fig-height: 5.5
+
+mapa_mx(datos, "cluster", color_txt = "white") +
+  scale_fill_manual(values = cl_cols_n, name = "Cluster") +
+  labs(title = "Grupos de estados con perfiles de gasto parecidos",
+       subtitle = sprintf("k = %d · los grupos explican %.1f%% de la variabilidad", cl_k, cl_pct_entre))
+```
+
+
+# Conclusiones
+
+1.  **Análisis exploratorio.** Carnes, alimentos fuera del hogar y cereales concentran cerca de la mitad del gasto. Cereales y alimentos fuera del hogar se distribuyen de forma simétrica, y carnes tiene una cola hacia valores altos por Tabasco. Los mapas muestran un patrón regional claro entre Norte, Centro y Sur.
+2.  **Correlación y normal bivariada.** Bebidas y verduras tienen una correlación de `r round(rho_bv, 2)`. Como las 15 categorías suman 100%, su matriz de covarianzas es singular y muchas correlaciones negativas están forzadas por esa restricción.
+3.  **Ajuste de distribuciones.** Cereales se aproxima bien con una normal (media `r round(mu_c, 2)`, desviación `r round(s_c, 2)`) estimada por momentos. Carnes no es normal y se describe mejor con una distribución asimétrica como la gamma.
+4.  **Estimación por intervalos.** Con 95% de confianza, el gasto promedio en cereales está entre `r round(ic_cer[["inf"]], 2)`% y `r round(ic_cer[["sup"]], 2)`%, y el de carnes entre `r round(ic_car[["inf"]], 2)`% y `r round(ic_car[["sup"]], 2)`%. La proporción de estados que gastan más que el promedio en carnes está entre `r round(exacto[1], 3)` y `r round(exacto[2], 3)` (intervalo exacto).
+5.  **Pruebas de hipótesis.** Entre Norte y Sur, `r sum(ht_ns$p < alfa)` de 15 categorías difieren sin corregir y `r sum(ht_ns$sig)` después de la corrección de Holm (`r lista_txt(ht_ns$categoria[ht_ns$sig])`). La prueba exacta de Fisher da p = `r fp(ht_fisher$p.value)` para la independencia entre zona y gasto alto en carnes.
+6.  **ANOVA.** Para carnes, F = `r round(an_F, 2)` (p = `r fp(an_p)`); la zona explica `r round(100 * an_eta2, 1)`% de la variabilidad. Con Tukey, los pares significativos son: `r lista_txt(tuk_sig)`. Con Holm, la zona es significativa en `r sum(an_todas$p_holm < alfa)` de las 15 categorías.
+7.  **PCA.** PC1 explica `r round(pca_pct[1], 1)`% de la varianza y PC2 `r round(pca_pct[2], 1)`% (`r round(pca_acum[2], 1)`% acumulado). Se necesitan `r n_80` componentes para llegar a 80% y el criterio de Kaiser retiene `r n_kaiser`.
+8.  **Clusters.** La silueta elige k = `r cl_k` grupos, que explican `r round(cl_pct_entre, 1)`% de la variabilidad total; los tamaños son `r paste0(table(datos$cluster), " (", round(100 * prop.table(table(datos$cluster)), 1), "%)", collapse = ", ")` estados, en el orden de los clusters.
+
+**Limitaciones.** Hay solo 32 observaciones, y los resultados son estimaciones basadas en esa muestra de estados, no probabilidades "reales" de un fenómeno aleatorio. Además, que dos variables estén relacionadas no significa que una cause la otra. Al hacer muchas pruebas a la vez hay riesgo de falsos positivos (por eso se usó Holm), y con grupos tan pequeños (Norte tiene 10 estados y Sur 8) las pruebas tienen poca potencia y los supuestos de normalidad son difíciles de verificar. Los datos son composicionales (suman 100%), lo que fuerza correlaciones negativas y afecta la lectura del PCA y de los clusters. Los clusters dependen del método, de la estandarización y del número de grupos elegido, así que son una descripción exploratoria y no una clasificación definitiva.
+
+# Referencias y notas {.unnumbered}
+
+- Base de datos: *alimentos_porcentaje.csv* (distribución porcentual del gasto en alimentos por entidad federativa), que debe estar en la misma carpeta que este archivo.
+- Notas de clase de Estadística Aplicada (<https://cyebram.quarto.pub/ea_notas2/hipotesis.html>).
+- Software: R (`r R.version.string`) y Quarto. Paquetes: readr, dplyr, tidyr, ggplot2 y knitr; para los mapas, sf y rnaturalearth (gridExtra y MASS son opcionales). El PCA, los clusters, el ANOVA y las pruebas usan funciones de R base (`prcomp`, `kmeans`, `hclust`, `aov`, `t.test`, `fisher.test`, etc.).
